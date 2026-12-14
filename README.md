@@ -152,7 +152,7 @@ sequenceDiagram
 | `auto_counter_poke` | `bool` | `true` | `true / false` | 拟人化自动反戳开关；有人戳机器人自身时是否执行反戳 |
 | `counter_poke_delay` | `float` | `0.8` | `0.1 ~ 5.0` | 反戳延迟时间（秒），模拟真实人类看到并反手戳回去的动作反应手速 |
 | `counter_poke_text` | `string` | `"哼，反戳你一下！"` | 任意文本 | 反戳时随附发送的台词（若留空则仅执行物理反戳，不发文字） |
-| `admins_id` | `list` | `["2973338092"]` | QQ 号列表 | 管理员白名单；管理员享受无冷却限频、特权放行待遇 |
+| `admins_id` | `list` | `[]` | QQ 号列表 | 额外管理员白名单（自动合并 AstrBot 全局管理员）；管理员享受无冷却限频、特权放行待遇 |
 
 ---
 

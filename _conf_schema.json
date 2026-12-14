@@ -42,11 +42,32 @@
   },
   "admins_id": {
     "title": "管理员 QQ 列表",
-    "description": "拥有免冷却特权及高级管理操作权限的管理员 QQ 列表",
+    "description": "拥有免冷却特权及高级管理操作权限的管理员 QQ 列表（会自动合并 AstrBot 全局 admins_id）",
     "type": "list",
-    "default": [
-      "2973338092"
-    ],
-    "hint": "管理员 QQ 账号列表，具备绕过冷却限频特权"
+    "default": [],
+    "hint": "额外管理员 QQ 账号列表，留空则自动继承 AstrBot 全局管理员"
+  },
+  "sticker_vault_dir": {
+    "title": "表情包库存储目录",
+    "description": "自成长语义表情包库（SQLite 与图片文件）的存储目录；留空则自动使用插件数据目录",
+    "type": "string",
+    "default": "",
+    "hint": "可选，填写绝对路径以指定自定义磁盘目录或复用已有表情库"
+  },
+  "napcat_mjs_path": {
+    "title": "NapCat 表情表路径 (napcat.mjs)",
+    "description": "可选，指定本机 NapCat 的 napcat.mjs 文件路径以自动加载完整官方 QQ 小黄脸词典；留空则使用内置常用词典",
+    "type": "string",
+    "default": "",
+    "hint": "例如 NapCat 安装目录下的 resources/app/napcat/napcat.mjs"
+  },
+  "daily_ingest_limit": {
+    "title": "每日自动收录上限",
+    "description": "每日最多自动收录的新表情包数量（0 表示不限制），用于控制免费 Gemini 识图/向量额度消耗",
+    "type": "int",
+    "default": 80,
+    "hint": "推荐 50~200，设为 0 表示不限制",
+    "minimum": 0,
+    "maximum": 10000
   }
 }

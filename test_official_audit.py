@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -130,7 +131,7 @@ class MockEvent:
         return self._message_str
 
     def is_admin(self) -> bool:
-        return self.role == "admin" or self._sender_id == "2973338092"
+        return self.role == "admin" or self._sender_id == "100001"
 
     def plain_result(self, text: str) -> Dict[str, Any]:
         return {"type": "plain", "text": text}
@@ -146,20 +147,24 @@ class OfficialAuditTestSuite(unittest.IsolatedAsyncioTestCase):
         print("=" * 70)
 
     async def asyncSetUp(self):
+        self._tmp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.mock_context = MagicMock()
+        self.mock_context.get_config.return_value = {"admins_id": ["100001"]}
         self.default_config = {
             "poke_cooldown": 2,
             "react_cooldown": 1,
             "auto_counter_poke": True,
             "counter_poke_delay": 0.1,  # 测试环境采用快速延迟
             "counter_poke_text": "哼，反戳你一下！",
-            "admins_id": ["2973338092"],
+            "admins_id": ["100001"],
+            "sticker_vault_dir": self._tmp_dir.name,
         }
         self.plugin = QQPokeReactPlugin(self.mock_context, self.default_config)
         await self.plugin.initialize()
 
     async def asyncTearDown(self):
         await self.plugin.terminate()
+        self._tmp_dir.cleanup()
 
     # =================================================================
     # 一、官方目录规范、资产与配置合规审查
@@ -217,8 +222,11 @@ class OfficialAuditTestSuite(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(default_cfg.get("counter_poke_text"), "哼，反戳你一下！")
         self.assertIsInstance(default_cfg.get("counter_poke_text"), str)
 
-        self.assertEqual(default_cfg.get("admins_id"), ["2973338092"])
+        self.assertEqual(default_cfg.get("admins_id"), [])
         self.assertIsInstance(default_cfg.get("admins_id"), list)
+        self.assertEqual(default_cfg.get("sticker_vault_dir"), "")
+        self.assertEqual(default_cfg.get("napcat_mjs_path"), "")
+        self.assertEqual(default_cfg.get("daily_ingest_limit"), 80)
         print("  [PASS] 1.2 _conf_schema.json 解析与 AstrBotConfig 默认值转换通过")
 
     def test_03_logo_dimensions_strict_256(self):
@@ -433,25 +441,26 @@ class OfficialAuditTestSuite(unittest.IsolatedAsyncioTestCase):
     # =================================================================
 
     def test_12_plugin_lifecycle_and_hot_reload(self):
-        """4.1 Star 插件参数配置、截断防御与管理员 2973338092 兜底保证"""
+        """4.1 Star 插件参数配置、截断防御与全局管理员合并保证"""
         self.assertEqual(self.plugin.poke_cooldown, 2)
         self.assertEqual(self.plugin.react_cooldown, 1)
         self.assertTrue(self.plugin.auto_counter_poke)
         self.assertEqual(self.plugin.counter_poke_delay, 0.1)
-        self.assertIn("2973338092", self.plugin.admins_id)
+        self.assertIn("100001", self.plugin.admins_id)
 
-        # 越界值防御截断测试
+        # 越界值防御截断测试（同时验证自动合并 context.get_config().admins_id）
         bad_config = {
             "poke_cooldown": 999,  # 截断至 30
             "react_cooldown": -10,  # 截断至 1
             "counter_poke_delay": 0.01,  # 截断至 0.1
-            "admins_id": ["99999"],  # 自动补全 2973338092
+            "admins_id": ["99999"],
+            "sticker_vault_dir": self._tmp_dir.name,
         }
         plugin_bad = QQPokeReactPlugin(self.mock_context, bad_config)
         self.assertEqual(plugin_bad.poke_cooldown, 30)
         self.assertEqual(plugin_bad.react_cooldown, 1)
         self.assertEqual(plugin_bad.counter_poke_delay, 0.1)
-        self.assertIn("2973338092", plugin_bad.admins_id)
+        self.assertIn("100001", plugin_bad.admins_id)
         self.assertIn("99999", plugin_bad.admins_id)
         print("  [PASS] 4.1 Star 插件生命周期配置热更新与安全防御截断通过")
 
@@ -489,7 +498,7 @@ class OfficialAuditTestSuite(unittest.IsolatedAsyncioTestCase):
         res_limit = await self.plugin.poke_user(event, user_id="12345678")
         self.assertIn("限频提示", res_limit)
 
-        event_admin = MockEvent(sender_id="2973338092", group_id="888888")
+        event_admin = MockEvent(sender_id="100001", group_id="888888")
         res_admin = await self.plugin.poke_user(event_admin, user_id="12345678")
         self.assertIn("成功在群 888888 中戳了用户 12345678", res_admin)
         print("  [PASS] 5.1 poke_user 工具目标智能解析、证据隔离与限频沙箱通过")

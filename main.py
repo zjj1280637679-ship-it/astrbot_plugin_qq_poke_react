@@ -107,29 +107,50 @@ class QQPokeReactPlugin(Star):
         # 1. 初始化防风控滑动窗口限频器与动作引擎
         self.rate_limiter = RateLimiter()
         self.engine = ActionEngine(rate_limiter=self.rate_limiter)
-
-        # 2. 初始化官方 QQ 小黄脸全量表 (329个) + D 盘自成长语义表情包库
-        self.face_registry = QQFaceRegistry()
-        self.sticker_vault = StickerVault()
         self._bg_tasks: Set[asyncio.Task[Any]] = set()
 
-        # 3. 读取并热更新配置参数
+        # 2. 读取配置参数（必须在初始化词典与表情库之前，确保路径与限额生效）
         self._load_config()
+
+        # 3. 初始化官方 QQ 小黄脸词典 + 自成长语义表情包库
+        astrbot_cfg = self._get_astrbot_core_config()
+        self.face_registry = QQFaceRegistry(napcat_mjs_path=self.napcat_mjs_path or None)
+        self.sticker_vault = StickerVault(
+            vault_dir=self.sticker_vault_dir or None,
+            astrbot_config=astrbot_cfg,
+            daily_ingest_limit=self.daily_ingest_limit,
+        )
+
+    def _get_astrbot_core_config(self) -> Optional[Dict[str, Any]]:
+        """安全读取 AstrBot 全局内存配置（用于继承 admins_id 与 google_free Key 池）。"""
+        getter = getattr(self.context, "get_config", None)
+        if callable(getter):
+            try:
+                core_cfg = getter()
+                if isinstance(core_cfg, dict):
+                    return core_cfg
+            except Exception:
+                pass
+        return None
 
     def _load_config(self) -> None:
         """从配置字典加载插件参数并建立安全边界"""
         cfg = self.config or {}
 
-        # 管理员 QQ 列表 (保证 2973338092 始终在列)
-        raw_admins = cfg.get("admins_id", ["2973338092"])
+        # 管理员 QQ 列表（合并插件配置与 AstrBot 全局 admins_id，零硬编码个人账号）
+        self.admins_id: Set[str] = set()
+        raw_admins = cfg.get("admins_id", [])
         if isinstance(raw_admins, list):
-            self.admins_id: Set[str] = {
+            self.admins_id.update(
                 str(a).strip() for a in raw_admins if str(a).strip()
-            }
-        else:
-            self.admins_id = {"2973338092"}
-        if "2973338092" not in self.admins_id:
-            self.admins_id.add("2973338092")
+            )
+        core_cfg = self._get_astrbot_core_config()
+        if isinstance(core_cfg, dict):
+            core_admins = core_cfg.get("admins_id", [])
+            if isinstance(core_admins, list):
+                self.admins_id.update(
+                    str(a).strip() for a in core_admins if str(a).strip()
+                )
 
         # 限频冷却时间配置
         try:
@@ -157,24 +178,50 @@ class QQPokeReactPlugin(Star):
         except (TypeError, ValueError):
             self.sticker_cooldown = 5
 
+        self.sticker_vault_dir = str(cfg.get("sticker_vault_dir", "") or "").strip()
+        self.napcat_mjs_path = str(cfg.get("napcat_mjs_path", "") or "").strip()
+        try:
+            self.daily_ingest_limit = max(0, min(int(cfg.get("daily_ingest_limit", 80)), 10000))
+        except (TypeError, ValueError):
+            self.daily_ingest_limit = 80
+
     async def initialize(self) -> None:
         """插件激活/载入生命周期钩子"""
         self._load_config()
+        vault_count = self.sticker_vault.count()
         self._log.info(
             f"[{PLUGIN_NAME}] 插件初始化完成 (poke_cooldown={self.poke_cooldown}s, "
             f"react_cooldown={self.react_cooldown}s, auto_counter_poke={self.auto_counter_poke}, "
-            f"counter_poke_delay={self.counter_poke_delay}s, admins={list(self.admins_id)})"
+            f"counter_poke_delay={self.counter_poke_delay}s, "
+            f"vault_dir={self.sticker_vault.vault_dir}, vault_items={vault_count}, "
+            f"daily_ingest_limit={self.daily_ingest_limit}, admins_count={len(self.admins_id)})"
         )
 
     async def terminate(self) -> None:
-        """插件卸载生命周期回调，释放限频记录与网络连接"""
+        """插件卸载生命周期回调，取消后台收录任务并释放连接与限频记录"""
+        pending = [t for t in list(self._bg_tasks) if not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            try:
+                await asyncio.gather(*pending, return_exceptions=True)
+            except Exception as e:
+                self._log.debug(f"[{PLUGIN_NAME}] 等待后台任务取消异常: {e}")
+        self._bg_tasks.clear()
+
+        if getattr(self, "sticker_vault", None):
+            try:
+                await self.sticker_vault.close()
+            except Exception as e:
+                self._log.debug(f"[{PLUGIN_NAME}] 释放表情包库连接异常: {e}")
+
         if self.engine:
             try:
                 await self.engine.close()
             except Exception as e:
                 self._log.debug(f"[{PLUGIN_NAME}] 释放引擎连接异常: {e}")
         self.rate_limiter.clear()
-        self._log.info(f"[{PLUGIN_NAME}] 插件卸载并释放限频器资源完成")
+        self._log.info(f"[{PLUGIN_NAME}] 插件卸载并释放后台任务、连接与限频器资源完成")
 
     # -----------------------------------------------------------------
     # 内部辅助方法
@@ -789,7 +836,7 @@ class QQPokeReactPlugin(Star):
         """
         1) S1a: 将入站 Comp.Face(id=...) 自动补译为紧凑语义 `[QQ表情:汪汪]`，治好 AI 看不懂裸编号的盲区；
         2) S1b: 从 raw_message 抢救被 aiocqhttp 静默丢弃的商城表情 `mface`，补回 `[商城表情:<summary>]` 并入库；
-        3) S3: 后台静默收录群友/私聊发来的动画表情包 (sub_type=1) 到 D 盘语义仓库（非阻塞）。
+        3) S3: 后台静默收录群友/私聊发来的动画表情包 (sub_type=1) 到本地语义仓库（非阻塞）。
         """
         msg_obj = getattr(event, "message_obj", None)
         if not msg_obj:

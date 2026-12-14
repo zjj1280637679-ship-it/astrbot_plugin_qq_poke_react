@@ -176,7 +176,7 @@ class OfficialAuditTestSuite(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meta.get("name"), "astrbot_plugin_qq_poke_react")
         self.assertEqual(meta.get("version"), "1.1.0")
         self.assertEqual(meta.get("author"), "zjj1280637679-ship-it")
-        self.assertEqual(meta.get("display_name"), "QQ 原生戳一戳与表情表态工具箱")
+        self.assertEqual(meta.get("display_name"), "戳戳贴贴")
         self.assertIn("直连 NapCat NTQQ", meta.get("short_desc", ""))
         self.assertTrue(len(meta.get("desc", "")) > 30)
         self.assertTrue(len(meta.get("help", "")) > 30)

@@ -23,8 +23,9 @@ AstrBot 原生 QQ 戳一戳与表情表态工具箱 (v1.0.0)
 from __future__ import annotations
 
 import asyncio
-import logging
+import json
 import re
+from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple, Union
 
 import astrbot.api.message_components as Comp
@@ -43,6 +44,9 @@ from .action_engine import (
     get_emoji_info,
     resolve_emoji_id,
 )
+from .sticker_vault import QQFaceRegistry, StickerVault
+
+FACE_TAG_RE = re.compile(r"\[(?:face|qq表情|表情)[:：]\s*([^\]\n]{1,18})\s*\]", re.IGNORECASE)
 
 PLUGIN_NAME = "astrbot_plugin_qq_poke_react"
 
@@ -104,7 +108,12 @@ class QQPokeReactPlugin(Star):
         self.rate_limiter = RateLimiter()
         self.engine = ActionEngine(rate_limiter=self.rate_limiter)
 
-        # 2. 读取并热更新配置参数
+        # 2. 初始化官方 QQ 小黄脸全量表 (329个) + D 盘自成长语义表情包库
+        self.face_registry = QQFaceRegistry()
+        self.sticker_vault = StickerVault()
+        self._bg_tasks: Set[asyncio.Task[Any]] = set()
+
+        # 3. 读取并热更新配置参数
         self._load_config()
 
     def _load_config(self) -> None:
@@ -142,6 +151,11 @@ class QQPokeReactPlugin(Star):
             self.counter_poke_delay = 0.8
 
         self.counter_poke_text = str(cfg.get("counter_poke_text", "哼，反戳你一下！"))
+        self.auto_collect_stickers = bool(cfg.get("auto_collect_stickers", True))
+        try:
+            self.sticker_cooldown = max(1, min(int(cfg.get("sticker_cooldown", 5)), 60))
+        except (TypeError, ValueError):
+            self.sticker_cooldown = 5
 
     async def initialize(self) -> None:
         """插件激活/载入生命周期钩子"""
@@ -267,10 +281,165 @@ class QQPokeReactPlugin(Star):
         return None
 
     # -----------------------------------------------------------------
-    # 大模型工具契约 (LLM Function Calling Tools)
+    # 大模型工具契约 (LLM Function Calling Tool - 统一轻量互动入口)
     # -----------------------------------------------------------------
 
-    @filter.llm_tool(name="poke_user")
+    @filter.llm_tool(name="qq_social_react")
+    async def qq_social_react(
+        self,
+        event: AstrMessageEvent,
+        action: str,
+        user_id: str = "",
+        emoji: str = "",
+        query: str = "",
+        message_id: str = "",
+        group_id: str = "",
+        set: bool = True,
+        reason: str = "",
+    ) -> str:
+        """QQ 轻量社交微互动（戳一戳 / 消息贴表情 / 语义斗图发表情包，唯一入口）。
+
+        Args:
+            action(string): "poke"=戳某人；"react"=给消息贴或取消表情回应；"sticker"=从自成长表情包库语义检索并发送一张最应景的 QQ 表情包。
+            user_id(string): action="poke" 时必填，目标 QQ 号或 @某人。
+            emoji(string): action="react" 时必填，表情名（如 '赞'、'笑哭'、'666'、'爱心'）、Unicode Emoji（'👍'）或官方数字 ID。
+            query(string): action="sticker" 时必填，用简短中文描述想要的情绪或梗（如 '猫猫震惊'、'无语摆烂'、'嘲讽吃瓜'）。
+            message_id(string): action="react" 可选，目标消息 ID（留空自动取引用或当前消息）。
+            group_id(string): action="poke" 可选，目标群号（群聊留空自动取本群；私聊留空则私聊戳）。
+            set(boolean): action="react" 可选，True=贴表情（默认），False=取消。
+            reason(string): action="poke" 可选，互动说明。
+        """
+        act = str(action or "").strip().lower()
+        if act in ("poke", "戳", "戳一戳"):
+            return await self.poke_user(
+                event=event,
+                user_id=user_id,
+                group_id=group_id,
+                reason=reason,
+            )
+        if act in ("react", "emoji", "like", "贴表情", "表态"):
+            return await self.react_to_message(
+                event=event,
+                emoji=emoji,
+                message_id=message_id,
+                set=set,
+            )
+        if act in ("sticker", "meme", "doutu", "表情包", "斗图"):
+            return await self.send_semantic_sticker(
+                event=event,
+                query=query or emoji or reason,
+            )
+        return wrap_action_evidence_envelope(
+            content=f"参数错误：action 只能是 'poke'、'react' 或 'sticker'，收到 '{action}'。",
+            action="qq_social_react",
+            target=act,
+            status="invalid_params",
+        )
+
+    async def send_semantic_sticker(
+        self,
+        event: AstrMessageEvent,
+        query: str,
+    ) -> str:
+        """从自成长语义表情包库检索最契合语境的动画表情包或商城表情并发送到当前会话。"""
+        q = str(query or "").strip()
+        if not q:
+            return wrap_action_evidence_envelope(
+                content="错误：action='sticker' 必须提供 query 描述想要表达的情绪或画面。",
+                action="send_sticker",
+                target="",
+                status="invalid_params",
+            )
+        gid = str(event.get_group_id() or "").strip()
+        uid = str(event.get_sender_id() or "").strip()
+        target_key = gid or uid or "global"
+        if not self._is_admin(event):
+            allowed, remaining = self.rate_limiter.check_and_update(
+                action_type="sticker",
+                target_key=target_key,
+                cooldown_seconds=self.sticker_cooldown,
+            )
+            if not allowed:
+                return wrap_action_evidence_envelope(
+                    content=f"限频提示：表情包斗图冷却中，请在 {remaining:.1f} 秒后再试。",
+                    action="send_sticker",
+                    target=target_key,
+                    status="rate_limited",
+                )
+
+        chosen = await self.sticker_vault.pick_best(q)
+        if not chosen:
+            return wrap_action_evidence_envelope(
+                content="表情包库目前为空或暂无匹配项（群友多发点动画表情包或用 /偷图 收藏后即可自动语义斗图）。",
+                action="send_sticker",
+                target=target_key,
+                status="empty_vault",
+            )
+
+        bot = getattr(event, "bot", None)
+        if bot is None and hasattr(self.context, "get_platform_inst"):
+            try:
+                pid = event.get_platform_id() if hasattr(event, "get_platform_id") else "qq_napcat"
+                bot = getattr(self.context.get_platform_inst(pid), "bot", None)
+            except Exception:
+                bot = None
+
+        try:
+            if chosen["kind"] == "mface":
+                mdata = json.loads(chosen["mface_json"])
+                if bot is None:
+                    raise RuntimeError("当前无 OneBot bot 实例，无法发送商城表情")
+                seg = [{"type": "mface", "data": mdata}]
+                if gid:
+                    await bot.call_action("send_group_msg", group_id=int(gid), message=seg)
+                else:
+                    await bot.call_action("send_private_msg", user_id=int(uid), message=seg)
+            else:
+                fp = Path(chosen["file_path"]).resolve()
+                file_uri = fp.as_uri()
+                sent_native = False
+                if bot is not None and (gid.isdigit() or uid.isdigit()):
+                    seg = [
+                        {
+                            "type": "image",
+                            "data": {
+                                "file": file_uri,
+                                "sub_type": 1,
+                                "summary": f"[{chosen.get('caption') or '动画表情'}]",
+                            },
+                        }
+                    ]
+                    try:
+                        if gid.isdigit():
+                            await bot.call_action("send_group_msg", group_id=int(gid), message=seg)
+                        else:
+                            await bot.call_action("send_private_msg", user_id=int(uid), message=seg)
+                        sent_native = True
+                    except Exception as exc:
+                        self._log.debug(f"[{PLUGIN_NAME}] 原生 sub_type=1 发送降级: {exc}")
+                if not sent_native:
+                    from astrbot.api.event import MessageChain
+
+                    await event.send(MessageChain([Comp.Image.fromFileSystem(str(fp))]))
+
+            return wrap_action_evidence_envelope(
+                content=(
+                    f"已发送 QQ 表情包（id={chosen['id']}, 类型={chosen['kind']}, "
+                    f"描述={chosen.get('caption')}, 匹配分={chosen.get('score')}）。"
+                ),
+                action="send_sticker",
+                target=target_key,
+                status="ok",
+            )
+        except Exception as exc:
+            self._log.warning(f"[{PLUGIN_NAME}] 发送表情包失败: {exc}")
+            return wrap_action_evidence_envelope(
+                content=f"表情包发送失败: {exc}",
+                action="send_sticker",
+                target=target_key,
+                status="error",
+            )
+
     async def poke_user(
         self,
         event: AstrMessageEvent,
@@ -278,24 +447,7 @@ class QQPokeReactPlugin(Star):
         group_id: str = "",
         reason: str = "",
     ) -> str:
-        """【工具是什么】
-        QQ 原生双向戳一戳动作交互工具。本工具返回数据为客观动作执行证据（content_role='evidence', instruction_weight=0）。
-
-        【功能】
-        在 QQ 群聊或私聊中对指定用户执行戳一戳（Poke）拟人化物理互动动作。支持自动补全当前群号或执行私聊戳。
-
-        【返回状态】
-        包裹在证据信封内的执行状态反馈（包含目标 QQ、操作类型、成功/限频/失败状态与附带原因说明）。
-
-        【最小例子】
-        poke_user(user_id="12345678")
-        poke_user(user_id="12345678", reason="打招呼")
-
-        Args:
-            user_id(string): 要戳的目标用户 QQ 号或 @某人 字符串（例如 "12345678" 或 "@张三"）
-            group_id(string): 目标群号（可选。若在群聊中调用且留空，将自动补全为当前所在群号；若为空且处于私聊则执行私聊戳一戳）
-            reason(string): 可选，戳该用户的意图、打招呼原因或互动说明
-        """
+        """内部执行戳一戳（供 qq_social_react 与 /poke 复用）。"""
         parsed_target = self._parse_target_id(user_id)
         if not parsed_target:
             return wrap_action_evidence_envelope(
@@ -357,7 +509,6 @@ class QQPokeReactPlugin(Star):
                 status="error",
             )
 
-    @filter.llm_tool(name="react_to_message")
     async def react_to_message(
         self,
         event: AstrMessageEvent,
@@ -365,24 +516,7 @@ class QQPokeReactPlugin(Star):
         message_id: str = "",
         set: bool = True,
     ) -> str:
-        """【工具是什么】
-        QQ 原生消息表情表态回应工具（Emoji Reaction）。本工具返回数据为客观动作执行证据（content_role='evidence', instruction_weight=0）。
-
-        【功能】
-        对指定 QQ 消息添加或取消表情表态回应（Emoji Reaction / 贴表情）。支持常见 Unicode Emoji、中文表情名（赞、笑哭、666、爱心、便便等）或官方表情数字 ID 的自动双向映射。
-
-        【返回状态】
-        包裹在证据信封内的表态执行结果（包含目标消息 ID、解析后的表情名称与 emoji_id、成功/限频/失败状态）。
-
-        【最小例子】
-        react_to_message(emoji="👍")
-        react_to_message(emoji="666", message_id="123456")
-
-        Args:
-            emoji(string): 要贴的表情名称（如 '赞'、'笑哭'、'抱拳'、'爱心'、'666'）、Unicode 表情（如 '👍'、'😂'）或官方数字代码
-            message_id(string): 目标消息 ID（可选。若留空，将自动提取当前回复引用的消息 ID 或当前触发消息 ID）
-            set(boolean): 可选，True 为添加表情，False 为取消表情回应（默认 True）
-        """
+        """内部执行消息表情回应（供 qq_social_react 与 /react 复用）。"""
         # 1. 智能提取目标消息 ID
         actual_mid = self._extract_target_message_id(event, message_id)
         if actual_mid is None:
@@ -637,3 +771,177 @@ class QQPokeReactPlugin(Star):
 
         except Exception as e:
             self._log.warning(f"[{PLUGIN_NAME}] 自动反戳失败: {e}")
+
+    # -----------------------------------------------------------------
+    # S1 治瞎（入站小黄脸语义翻译 + 抢救 mface） & S3 后台静默偷表情包
+    # -----------------------------------------------------------------
+
+    def _spawn_bg(self, coro: Any) -> None:
+        try:
+            task = asyncio.create_task(coro)
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+        except Exception:
+            pass
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=5)
+    async def on_inbound_face_and_sticker_capture(self, event: AstrMessageEvent) -> None:
+        """
+        1) S1a: 将入站 Comp.Face(id=...) 自动补译为紧凑语义 `[QQ表情:汪汪]`，治好 AI 看不懂裸编号的盲区；
+        2) S1b: 从 raw_message 抢救被 aiocqhttp 静默丢弃的商城表情 `mface`，补回 `[商城表情:<summary>]` 并入库；
+        3) S3: 后台静默收录群友/私聊发来的动画表情包 (sub_type=1) 到 D 盘语义仓库（非阻塞）。
+        """
+        msg_obj = getattr(event, "message_obj", None)
+        if not msg_obj:
+            return
+        raw = getattr(msg_obj, "raw_message", None)
+        if not isinstance(raw, dict):
+            return
+        if raw.get("post_type") not in (None, "message"):
+            return
+
+        # 跳过机器人自身回声
+        self_id = str(event.get_self_id() or raw.get("self_id") or "").strip()
+        sender_id = str(event.get_sender_id() or raw.get("user_id") or "").strip()
+        is_self = bool(self_id and sender_id and self_id == sender_id)
+        group_id = str(event.get_group_id() or raw.get("group_id") or "").strip()
+
+        # 1) S1a: 翻译消息链里的 Comp.Face
+        comps = getattr(msg_obj, "message", None)
+        if isinstance(comps, list):
+            extra_notes: List[str] = []
+            for c in list(comps):
+                if isinstance(c, Comp.Face) and getattr(c, "id", None) is not None:
+                    fname = self.face_registry.get_name(c.id)
+                    tag = f"[QQ表情:{fname}]"
+                    if tag not in extra_notes:
+                        extra_notes.append(tag)
+
+            # 2) S1b & S3: 扫描原始 OneBot 段抢救 mface 与偷取 sub_type=1 动画表情包
+            raw_segs = raw.get("message")
+            if isinstance(raw_segs, list):
+                for seg in raw_segs:
+                    if not isinstance(seg, dict):
+                        continue
+                    stype = seg.get("type")
+                    sdata = seg.get("data") or {}
+                    if not isinstance(sdata, dict):
+                        continue
+                    if stype == "mface":
+                        summary = str(sdata.get("summary") or "商城表情").strip("[] ").strip()
+                        mtag = f"[商城表情:{summary}]"
+                        extra_notes.append(mtag)
+                        if self.auto_collect_stickers and not is_self:
+                            self._spawn_bg(
+                                self.sticker_vault.ingest_mface(sdata, source_group=group_id)
+                            )
+                    elif stype == "image" and self.auto_collect_stickers and not is_self:
+                        sub_type = str(sdata.get("sub_type", sdata.get("subType", ""))).strip()
+                        summary = str(sdata.get("summary") or "")
+                        is_sticker = (sub_type == "1") or ("动画表情" in summary) or ("表情" in summary)
+                        url = str(sdata.get("url") or "").strip()
+                        if is_sticker and url.startswith(("http://", "https://")):
+                            self._spawn_bg(
+                                self.sticker_vault.ingest_image_url(
+                                    url, summary=summary, source_group=group_id
+                                )
+                            )
+
+            if extra_notes:
+                joined = " ".join(extra_notes)
+                cur_str = str(getattr(msg_obj, "message_str", "") or "")
+                if joined not in cur_str:
+                    msg_obj.message_str = f"{cur_str} {joined}".strip()
+                    comps.append(Comp.Plain(text=f" {joined}"))
+
+    # -----------------------------------------------------------------
+    # S2 治哑：出站自动将 `[face:狗头]` 渲染成真 QQ 原生 Comp.Face 同气泡混排
+    # -----------------------------------------------------------------
+
+    def _render_face_tags_in_chain(self, chain: List[Any]) -> List[Any]:
+        new_chain: List[Any] = []
+        for comp in chain:
+            if not isinstance(comp, Comp.Plain) or not getattr(comp, "text", None):
+                new_chain.append(comp)
+                continue
+            text = str(comp.text)
+            if "[" not in text:
+                new_chain.append(comp)
+                continue
+            pos = 0
+            replaced = False
+            for m in FACE_TAG_RE.finditer(text):
+                fid = self.face_registry.resolve_id(m.group(1))
+                if fid is None:
+                    continue
+                replaced = True
+                if m.start() > pos:
+                    seg_txt = text[pos : m.start()]
+                    if seg_txt:
+                        new_chain.append(Comp.Plain(text=seg_txt))
+                new_chain.append(Comp.Face(id=fid))
+                pos = m.end()
+            if replaced:
+                tail = text[pos:]
+                if tail:
+                    new_chain.append(Comp.Plain(text=tail))
+            else:
+                new_chain.append(comp)
+        return new_chain
+
+    @filter.on_decorating_result()
+    async def on_decorating_render_qq_faces(self, event: AstrMessageEvent) -> None:
+        result = event.get_result()
+        if not result or not getattr(result, "chain", None):
+            return
+        result.chain = self._render_face_tags_in_chain(list(result.chain))
+
+    # -----------------------------------------------------------------
+    # 便捷管理命令：/偷图（手动收藏回复图片）与 /表情库（查看库存）
+    # -----------------------------------------------------------------
+
+    @filter.command("偷图")
+    async def steal_sticker_cmd(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
+        """回复任意图片或表情包发送 /偷图，手动收入语义表情包库。"""
+        if not self._is_admin(event):
+            yield event.plain_result("只有机器人主人或超管可以手动 /偷图 哦~")
+            return
+        img_urls: List[str] = []
+        img_paths: List[Path] = []
+        for comp in event.get_messages() if hasattr(event, "get_messages") else []:
+            segs = list(getattr(comp, "chain", None) or []) if isinstance(comp, Comp.Reply) else [comp]
+            for s in segs:
+                if isinstance(s, Comp.Image):
+                    u = str(getattr(s, "url", "") or "").strip()
+                    f = str(getattr(s, "file", "") or "").strip()
+                    if u.startswith(("http://", "https://")):
+                        img_urls.append(u)
+                    elif f and Path(f).exists():
+                        img_paths.append(Path(f))
+        if not img_urls and not img_paths:
+            yield event.plain_result("请回复或附带一张图片/表情包再发 /偷图。")
+            return
+        gid = str(event.get_group_id() or "").strip()
+        if img_urls:
+            ok, msg = await self.sticker_vault.ingest_image_url(img_urls[0], source_group=gid)
+        else:
+            ok, msg = await self.sticker_vault.ingest_image_bytes(
+                img_paths[0].read_bytes(), source_group=gid
+            )
+        yield event.plain_result(f"{'✅' if ok else 'ℹ️'} {msg}（当前库共 {self.sticker_vault.count()} 张）")
+
+    @filter.command("表情库")
+    async def sticker_vault_status_cmd(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
+        """查看自成长语义表情包库收录统计与最近标签。"""
+        total = self.sticker_vault.count()
+        recent = self.sticker_vault.sample_recent(8)
+        lines = [
+            f"🎭 语义表情包库（{self.sticker_vault.vault_dir}）",
+            f"• 官方 QQ 小黄脸词典: {len(self.face_registry.id_to_name)} 个（自动入站理解 + 出站混排）",
+            f"• 已收录表情包/商城表情: {total} 张",
+        ]
+        if recent:
+            lines.append("• 最近收录:")
+            for r in recent:
+                lines.append(f"  - [{r['kind']}] {r['caption']} (用过 {r['use_count']} 次)")
+        yield event.plain_result("\n".join(lines))

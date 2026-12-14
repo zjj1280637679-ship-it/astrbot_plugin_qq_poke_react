@@ -1,5 +1,5 @@
 name: astrbot_plugin_qq_poke_react
-display_name: QQ 原生戳一戳与表情表态工具箱
+display_name: "戳戳贴贴"
 desc: >-
   直连 NapCat NTQQ 的 OneBot 11 原生动作插件，打造身临其境的拟人化交互。
   内置高可用动作引擎，支持群聊与私聊的原生戳一戳（friend_poke / group_poke）、消息表情点赞表态（set_msg_emoji_like）、与双向智能表情词典解析；

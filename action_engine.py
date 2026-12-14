@@ -21,12 +21,19 @@ AstrBot 戳一戳与表情回应底层动作引擎与防风控限频器: action_
 """
 
 import asyncio
-import logging
 import threading
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union
 
-logger = logging.getLogger("astrbot_plugin_qq_poke_react.action_engine")
+try:
+    from astrbot.api import logger
+except Exception:  # pragma: no cover - standalone import fallback
+    class _NullLogger:
+        def debug(self, *a: Any, **kw: Any) -> None: pass
+        def info(self, *a: Any, **kw: Any) -> None: pass
+        def warning(self, *a: Any, **kw: Any) -> None: pass
+        def error(self, *a: Any, **kw: Any) -> None: pass
+    logger = _NullLogger()  # type: ignore[assignment]
 
 
 # =====================================================================
